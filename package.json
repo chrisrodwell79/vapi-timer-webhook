@@ -1,0 +1,16 @@
+{
+  "name": "vapi-timer-webhook",
+  "version": "1.0.0",
+  "description": "Render webhook service that starts in-call wrap-up timers from Vapi status-update events.",
+  "type": "module",
+  "main": "server.js",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2"
+  }
+}
