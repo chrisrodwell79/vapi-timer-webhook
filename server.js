@@ -216,18 +216,32 @@ async function createBooking(args = {}) {
 async function handleToolCalls(toolCallList) {
   const results = [];
   for (const call of toolCallList) {
+    // Vapi nests the actual function name/arguments under call.function, not
+    // at the top level - this is the part that didn't match the docs example
+    // and caused every call to fall through to "Unknown tool: undefined".
+    // Reading both shapes defensively in case Vapi ever changes this again.
+    const name = call.function?.name || call.name;
+    let args = call.function?.arguments ?? call.arguments;
+    if (typeof args === "string") {
+      try {
+        args = JSON.parse(args);
+      } catch {
+        args = {};
+      }
+    }
+
     try {
       let result;
-      if (call.name === "calcom_get_available_slots") {
-        result = await getAvailableSlots(call.arguments);
-      } else if (call.name === "calcom_create_booking") {
-        result = await createBooking(call.arguments);
+      if (name === "calcom_get_available_slots") {
+        result = await getAvailableSlots(args);
+      } else if (name === "calcom_create_booking") {
+        result = await createBooking(args);
       } else {
-        result = { error: `Unknown tool: ${call.name}` };
+        result = { error: `Unknown tool: ${name}` };
       }
       results.push({ toolCallId: call.id, result: JSON.stringify(result) });
     } catch (err) {
-      console.error(`[calcom] tool ${call.name} failed:`, err.message);
+      console.error(`[calcom] tool ${name} failed:`, err.message);
       results.push({ toolCallId: call.id, result: JSON.stringify({ error: err.message }) });
     }
   }
