@@ -9,11 +9,16 @@ const PORT = process.env.PORT || 3000;
 // --- Cal.com config ---
 const CALCOM_API_BASE = "https://api.cal.com/v2";
 const CALCOM_API_KEY = process.env.CALCOM_API_KEY || "";
-const CALCOM_EVENT_TYPE_ID = process.env.CALCOM_EVENT_TYPE_ID || "";
+// These are fallbacks only - the Vapi tool schema sends "username" and "eventSlug"
+// on every call, so whatever the assistant passes takes priority. Defaults here
+// just protect against an empty/missing value from the LLM.
+const CALCOM_USERNAME = process.env.CALCOM_USERNAME || "";
+const CALCOM_EVENT_SLUG = process.env.CALCOM_EVENT_SLUG || "";
 const CALCOM_DEFAULT_TIMEZONE = process.env.CALCOM_DEFAULT_TIMEZONE || "Europe/London";
 
 if (!CALCOM_API_KEY) console.warn("CALCOM_API_KEY is not set - calcom tool calls will fail.");
-if (!CALCOM_EVENT_TYPE_ID) console.warn("CALCOM_EVENT_TYPE_ID is not set - calcom tool calls will fail.");
+if (!CALCOM_USERNAME) console.warn("CALCOM_USERNAME is not set - this is the fallback used if the assistant doesn't pass one.");
+if (!CALCOM_EVENT_SLUG) console.warn("CALCOM_EVENT_SLUG is not set - this is the fallback used if the assistant doesn't pass one.");
 
 // Checkpoint timing (seconds from call start = status-update "in-progress").
 // Overridable via env vars for testing without waiting 21+ minutes per call.
@@ -137,19 +142,21 @@ async function calcomFetch(path, { method = "GET", body, apiVersion } = {}) {
   return json;
 }
 
+// Matches the Vapi tool "calcom_get_available_slots" params exactly:
+// startIso, endIso, timezone, username, eventSlug (all required in the Vapi schema).
 async function getAvailableSlots(args = {}) {
-  const timeZone = args.timeZone || CALCOM_DEFAULT_TIMEZONE;
-  const startDate = args.startDate || new Date().toISOString().slice(0, 10);
-  const daysAhead = Number(args.daysToSearch) > 0 ? Number(args.daysToSearch) : 5;
+  if (!args.startIso) throw new Error("startIso is required");
+  if (!args.endIso) throw new Error("endIso is required");
 
-  const start = new Date(startDate);
-  const end = new Date(start);
-  end.setDate(end.getDate() + daysAhead);
+  const timeZone = args.timezone || CALCOM_DEFAULT_TIMEZONE;
+  const username = args.username || CALCOM_USERNAME;
+  const eventSlug = args.eventSlug || CALCOM_EVENT_SLUG;
 
   const qs = new URLSearchParams({
-    eventTypeId: CALCOM_EVENT_TYPE_ID,
-    start: start.toISOString().slice(0, 10),
-    end: end.toISOString().slice(0, 10),
+    eventTypeSlug: eventSlug,
+    username,
+    start: args.startIso,
+    end: args.endIso,
     timeZone,
   });
 
@@ -159,7 +166,7 @@ async function getAvailableSlots(args = {}) {
   if (flat.length === 0) {
     return {
       available: false,
-      message: `No availability found between ${start.toISOString().slice(0, 10)} and ${end.toISOString().slice(0, 10)}.`,
+      message: `No availability found between ${args.startIso} and ${args.endIso}.`,
     };
   }
 
@@ -167,15 +174,20 @@ async function getAvailableSlots(args = {}) {
   return { available: true, timeZone, slots: flat.slice(0, 6) };
 }
 
+// Matches the Vapi tool "calcom_create_booking" params exactly:
+// name, email, notes, phone, startIso, timezone, username, eventSlug.
 async function createBooking(args = {}) {
-  if (!args.startTime) throw new Error("startTime is required - use a value returned by calcom_get_available_slots");
+  if (!args.startIso) throw new Error("startIso is required - use a value returned by calcom_get_available_slots");
   if (!args.name) throw new Error("name is required");
 
-  const timeZone = args.timeZone || CALCOM_DEFAULT_TIMEZONE;
+  const timeZone = args.timezone || CALCOM_DEFAULT_TIMEZONE;
+  const username = args.username || CALCOM_USERNAME;
+  const eventTypeSlug = args.eventSlug || CALCOM_EVENT_SLUG;
 
   const body = {
-    eventTypeId: Number(CALCOM_EVENT_TYPE_ID),
-    start: args.startTime,
+    eventTypeSlug,
+    username,
+    start: args.startIso,
     attendee: {
       name: args.name,
       email: args.email || undefined,
@@ -183,6 +195,10 @@ async function createBooking(args = {}) {
       phoneNumber: args.phone || undefined,
       language: "en",
     },
+    // Cal.com's default "Additional notes" booking field - confirm this lands
+    // correctly on a real test booking; if not, check the field name your
+    // event type actually uses under its booking form customization.
+    ...(args.notes ? { bookingFieldsResponses: { notes: args.notes } } : {}),
   };
 
   const data = await calcomFetch("/bookings", { method: "POST", body, apiVersion: "2024-08-13" });
