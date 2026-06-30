@@ -113,12 +113,20 @@ function scheduleCheckpoints(callId, controlUrl) {
 app.get("/", (req, res) => {
   res.json({ ok: true, activeCalls: activeCalls.size });
 });
+
 app.get("/health", (req, res) => {
-     res.json({ ok: true });
-   });
-app.post("/webhook", async (req, res) => {
-  if (WEBHOOK_SECRET && req.header("x-vapi-secret") !== WEBHOOK_SECRET) {
-    return res.status(401).json({ error: "unauthorized" });
+  res.json({ ok: true });
+});
+
+async function handleWebhook(req, res) {
+  // Accept the secret as either a header (x-vapi-secret) or a query string
+  // (?secret=...) - some Vapi dashboard plans don't expose Custom Credentials
+  // for setting custom headers, so the query string is the fallback.
+  if (WEBHOOK_SECRET) {
+    const provided = req.header("x-vapi-secret") || req.query.secret;
+    if (provided !== WEBHOOK_SECRET) {
+      return res.status(401).json({ error: "unauthorized" });
+    }
   }
 
   const message = req.body?.message;
@@ -151,7 +159,12 @@ app.post("/webhook", async (req, res) => {
   }
 
   res.status(200).json({ ok: true });
-});
+}
+
+// Mounted at both paths so it doesn't matter which one ends up configured
+// as the assistant's server.url.
+app.post("/webhook", handleWebhook);
+app.post("/vapi", handleWebhook);
 
 app.listen(PORT, () => {
   console.log(`Vapi timer webhook listening on port ${PORT}`);
