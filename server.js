@@ -87,7 +87,10 @@ async function postControl(controlUrl, payload) {
   }
 }
 
-async function forwardToZapier(rawBody) {
+const ZAPIER_MAX_ATTEMPTS = 3;
+const ZAPIER_RETRY_DELAY_MS = 1500; // fixed delay between retries - call has already ended, no rush
+
+async function forwardToZapier(rawBody, attempt = 1) {
   if (!ZAPIER_WEBHOOK_URL) return;
   try {
     const res = await fetch(ZAPIER_WEBHOOK_URL, {
@@ -96,10 +99,16 @@ async function forwardToZapier(rawBody) {
       body: JSON.stringify(rawBody),
     });
     if (!res.ok) {
-      console.error(`Zapier forward failed (${res.status}): ${await res.text()}`);
+      throw new Error(`status ${res.status}: ${await res.text()}`);
     }
+    if (attempt > 1) console.log(`Zapier forward succeeded on attempt ${attempt}`);
   } catch (err) {
-    console.error("Zapier forward error:", err.message);
+    console.error(`Zapier forward attempt ${attempt}/${ZAPIER_MAX_ATTEMPTS} failed:`, err.message);
+    if (attempt < ZAPIER_MAX_ATTEMPTS) {
+      await new Promise((r) => setTimeout(r, ZAPIER_RETRY_DELAY_MS));
+      return forwardToZapier(rawBody, attempt + 1);
+    }
+    console.error(`Zapier forward gave up after ${ZAPIER_MAX_ATTEMPTS} attempts - transcript for this event was not delivered.`);
   }
 }
 
