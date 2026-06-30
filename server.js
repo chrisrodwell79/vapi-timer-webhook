@@ -113,7 +113,9 @@ function scheduleCheckpoints(callId, controlUrl) {
 app.get("/", (req, res) => {
   res.json({ ok: true, activeCalls: activeCalls.size });
 });
-
+app.get("/health", (req, res) => {
+     res.json({ ok: true });
+   });
 app.post("/webhook", async (req, res) => {
   if (WEBHOOK_SECRET && req.header("x-vapi-secret") !== WEBHOOK_SECRET) {
     return res.status(401).json({ error: "unauthorized" });
