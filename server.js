@@ -1,5 +1,4 @@
 import express from "express";
-
 const app = express();
 app.use(express.json({ limit: "2mb" }));
 
@@ -7,12 +6,20 @@ const VAPI_PRIVATE_KEY = process.env.VAPI_PRIVATE_KEY || "";
 const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || ""; // optional but recommended
 const PORT = process.env.PORT || 3000;
 
+// --- Cal.com config ---
+const CALCOM_API_BASE = "https://api.cal.com/v2";
+const CALCOM_API_KEY = process.env.CALCOM_API_KEY || "";
+const CALCOM_EVENT_TYPE_ID = process.env.CALCOM_EVENT_TYPE_ID || "";
+const CALCOM_DEFAULT_TIMEZONE = process.env.CALCOM_DEFAULT_TIMEZONE || "Europe/London";
+
+if (!CALCOM_API_KEY) console.warn("CALCOM_API_KEY is not set - calcom tool calls will fail.");
+if (!CALCOM_EVENT_TYPE_ID) console.warn("CALCOM_EVENT_TYPE_ID is not set - calcom tool calls will fail.");
+
 // Checkpoint timing (seconds from call start = status-update "in-progress").
 // Overridable via env vars for testing without waiting 21+ minutes per call.
 const T1 = Number(process.env.CHECKPOINT_1_SECONDS || 21 * 60); // 21:00 - "4 min left" + wrap-up mode
 const T2 = Number(process.env.CHECKPOINT_2_SECONDS || 23 * 60); // 23:00 - "2 min left" + recap mode
 const T3 = Number(process.env.CHECKPOINT_3_SECONDS || 24 * 60 + 15); // 24:15 - final recap, agent-led
-
 const CHECKPOINTS = [
   {
     label: "4-min-warning",
@@ -110,6 +117,107 @@ function scheduleCheckpoints(callId, controlUrl) {
   console.log(`[${callId}] timers scheduled: ${CHECKPOINTS.map((c) => c.label).join(", ")}`);
 }
 
+// --- Cal.com helpers ---
+
+async function calcomFetch(path, { method = "GET", body, apiVersion } = {}) {
+  const res = await fetch(`${CALCOM_API_BASE}${path}`, {
+    method,
+    headers: {
+      authorization: `Bearer ${CALCOM_API_KEY}`,
+      "content-type": "application/json",
+      "cal-api-version": apiVersion,
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const message = json?.error?.message || json?.message || res.statusText;
+    throw new Error(`Cal.com ${method} ${path} failed (${res.status}): ${message}`);
+  }
+  return json;
+}
+
+async function getAvailableSlots(args = {}) {
+  const timeZone = args.timeZone || CALCOM_DEFAULT_TIMEZONE;
+  const startDate = args.startDate || new Date().toISOString().slice(0, 10);
+  const daysAhead = Number(args.daysToSearch) > 0 ? Number(args.daysToSearch) : 5;
+
+  const start = new Date(startDate);
+  const end = new Date(start);
+  end.setDate(end.getDate() + daysAhead);
+
+  const qs = new URLSearchParams({
+    eventTypeId: CALCOM_EVENT_TYPE_ID,
+    start: start.toISOString().slice(0, 10),
+    end: end.toISOString().slice(0, 10),
+    timeZone,
+  });
+
+  const data = await calcomFetch(`/slots?${qs.toString()}`, { apiVersion: "2024-09-04" });
+  const flat = Object.values(data.data || {}).flat().map((s) => s.start);
+
+  if (flat.length === 0) {
+    return {
+      available: false,
+      message: `No availability found between ${start.toISOString().slice(0, 10)} and ${end.toISOString().slice(0, 10)}.`,
+    };
+  }
+
+  // Cap how many options we hand back - don't read out 40 times on a call.
+  return { available: true, timeZone, slots: flat.slice(0, 6) };
+}
+
+async function createBooking(args = {}) {
+  if (!args.startTime) throw new Error("startTime is required - use a value returned by calcom_get_available_slots");
+  if (!args.name) throw new Error("name is required");
+
+  const timeZone = args.timeZone || CALCOM_DEFAULT_TIMEZONE;
+
+  const body = {
+    eventTypeId: Number(CALCOM_EVENT_TYPE_ID),
+    start: args.startTime,
+    attendee: {
+      name: args.name,
+      email: args.email || undefined,
+      timeZone,
+      phoneNumber: args.phone || undefined,
+      language: "en",
+    },
+  };
+
+  const data = await calcomFetch("/bookings", { method: "POST", body, apiVersion: "2024-08-13" });
+  const booking = data.data;
+
+  return {
+    confirmed: true,
+    bookingId: booking.uid,
+    start: booking.start,
+    end: booking.end,
+    joinLink: booking.location || null,
+  };
+}
+
+async function handleToolCalls(toolCallList) {
+  const results = [];
+  for (const call of toolCallList) {
+    try {
+      let result;
+      if (call.name === "calcom_get_available_slots") {
+        result = await getAvailableSlots(call.arguments);
+      } else if (call.name === "calcom_create_booking") {
+        result = await createBooking(call.arguments);
+      } else {
+        result = { error: `Unknown tool: ${call.name}` };
+      }
+      results.push({ toolCallId: call.id, result: JSON.stringify(result) });
+    } catch (err) {
+      console.error(`[calcom] tool ${call.name} failed:`, err.message);
+      results.push({ toolCallId: call.id, result: JSON.stringify({ error: err.message }) });
+    }
+  }
+  return results;
+}
+
 app.get("/", (req, res) => {
   res.json({ ok: true, activeCalls: activeCalls.size });
 });
@@ -131,6 +239,12 @@ async function handleWebhook(req, res) {
 
   const message = req.body?.message;
   if (!message) return res.status(200).json({ ok: true });
+
+  // --- Cal.com tool calls (availability + booking) ---
+  if (message.type === "tool-calls") {
+    const results = await handleToolCalls(message.toolCallList || []);
+    return res.status(200).json({ results });
+  }
 
   const callId = message.call?.id;
 
