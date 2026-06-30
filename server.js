@@ -6,6 +6,14 @@ const VAPI_PRIVATE_KEY = process.env.VAPI_PRIVATE_KEY || "";
 const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || ""; // optional but recommended
 const PORT = process.env.PORT || 3000;
 
+// Zapier used to receive status-update / end-of-call-report / session.created /
+// transcript[final] directly from Vapi's assistant-level Server URL. Now that
+// Server URL points here instead (so tool-calls and the timer logic work), we
+// relay everything except tool-calls on to Zapier so its zap keeps working
+// exactly as before.
+const ZAPIER_WEBHOOK_URL = process.env.ZAPIER_WEBHOOK_URL || "";
+if (!ZAPIER_WEBHOOK_URL) console.warn("ZAPIER_WEBHOOK_URL is not set - transcripts will not be forwarded to Zapier.");
+
 // --- Cal.com config ---
 const CALCOM_API_BASE = "https://api.cal.com/v2";
 const CALCOM_API_KEY = process.env.CALCOM_API_KEY || "";
@@ -76,6 +84,22 @@ async function postControl(controlUrl, payload) {
     }
   } catch (err) {
     console.error("Control POST error:", err.message);
+  }
+}
+
+async function forwardToZapier(rawBody) {
+  if (!ZAPIER_WEBHOOK_URL) return;
+  try {
+    const res = await fetch(ZAPIER_WEBHOOK_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(rawBody),
+    });
+    if (!res.ok) {
+      console.error(`Zapier forward failed (${res.status}): ${await res.text()}`);
+    }
+  } catch (err) {
+    console.error("Zapier forward error:", err.message);
   }
 }
 
@@ -301,6 +325,12 @@ async function handleWebhook(req, res) {
   } catch (err) {
     console.error("Webhook handling error:", err);
   }
+
+  // Relay everything that isn't a tool-call on to Zapier, so the transcript ->
+  // assessment-report zap keeps receiving status-update / end-of-call-report /
+  // session.created / transcript[final] exactly as it did before this service
+  // became the assistant's Server URL.
+  await forwardToZapier(req.body);
 
   res.status(200).json({ ok: true });
 }
